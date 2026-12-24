@@ -2055,7 +2055,7 @@ def collect_items(args, paths, items, errors, light=False, results=None):
                       updated=node["updatedAt"], move=move)
         title = f"{slug}#{node['number']}  {clean(node['title'])}"
         key, activity = node_identity(node), node["updatedAt"]
-        if thread and (thread_rank(thread) < 2 or not move["yours"]):
+        if thread and not move["yours"]:
             # Directed threads lead the menu; passive ones go to the bottom.
             add(UNREAD if thread_rank(thread) < 2 else PASSIVE, title,
                 prompt + unread_note(thread), key, activity, thread=thread, unread=True,
@@ -2063,8 +2063,8 @@ def collect_items(args, paths, items, errors, light=False, results=None):
                 order=(thread["rank"], 0),
                 home=home, details=[thread_reason(thread)] + details, **common)
         elif thread:
-            # A passive thread on something that is your move stays in Needs
-            # you (marked unread) rather than sinking with the passive ones.
+            # Your move always goes in Needs you, marked unread, so an unread
+            # thread never hides it in Unread or sinks it with the passive ones.
             add(NEEDS_YOU, title, prompt + unread_note(thread), key, activity,
                 thread=thread, unread=True,
                 meta=" · ".join(filter(None, [thread_reason(thread), meta])),
