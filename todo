@@ -511,9 +511,10 @@ def fetch_repositories(token, warnings):
 
 
 def upstream_copies(token, candidates, warnings):
-    """The fork branches among candidates that are only copies of the parent
-    repository's branch of the same name: the same commit, or an older one
-    the parent's branch already contains. Returns their (repo, branch) keys."""
+    """The fork branches among candidates that hold nothing the parent
+    repository lacks: the parent's default branch already contains them, or
+    they are copies of the parent's branch of the same name (the same commit,
+    or an older one it contains). Returns their (repo, branch) keys."""
     forks = {}
     for repository, _, ref in candidates:
         parent = (repository.get("parent") or {}).get("nameWithOwner")
@@ -525,25 +526,48 @@ def upstream_copies(token, candidates, warnings):
         return {ref["name"]: (ref.get("target") or {}).get("oid")
                 for ref in all_refs(token, UPSTREAM_QUERY, parent, warnings)}
 
-    def contained(check):
-        parent, theirs, tip = check
+    def contained(chunk):
+        """Of chunk's (parent, fork slug, branch, tip, has same name), the
+        indexes whose tip the parent's default branch or same-named branch
+        contains."""
+        parts = []
+        for index, (parent, slug, name, tip, same) in enumerate(chunk):
+            owner, repo = parent.split("/", 1)
+            # owner:branch names the branch in that owner's fork of the parent.
+            head = json.dumps(f"{slug.split('/', 1)[0]}:{name}")
+            compare = f"compare(headRef: {head}) {{ aheadBy headTarget {{ oid }} }}"
+            parts.append(
+                f"c{index}: repository(owner: {json.dumps(owner)}, name: {json.dumps(repo)}) "
+                f"{{ defaultBranchRef {{ {compare} }} "
+                + (f"ref(qualifiedName: {json.dumps('refs/heads/' + name)}) {{ {compare} }} "
+                   if same else "") + "}")
         try:
-            comparison, _ = rest(token, f"/repos/{parent}/compare/{theirs}...{tip}")
+            data = graphql(token, "{ %s }" % "\n".join(parts)).get("data") or {}
         except RuntimeError:
-            return False  # can't tell; list it
-        return (comparison or {}).get("ahead_by") == 0
+            return set()  # can't tell; list them
+        inside = set()
+        for index, (_, _, _, tip, _) in enumerate(chunk):
+            repository = data.get(f"c{index}") or {}
+            for base in (repository.get("defaultBranchRef"), repository.get("ref")):
+                comparison = (base or {}).get("compare") or {}
+                # Only trust it for the commit we listed (not a newer push,
+                # or another fork of the parent with the same owner).
+                if (comparison.get("aheadBy") == 0
+                        and (comparison.get("headTarget") or {}).get("oid") == tip):
+                    inside.add(index)
+        return inside
 
     copies, checks = set(), []
     with ThreadPoolExecutor(max_workers=8) as pool:
         for parent, upstream in zip(forks, pool.map(tips, forks)):
             for slug, name, tip in forks[parent]:
-                theirs = upstream.get(name)
-                if tip == theirs:
+                if tip == upstream.get(name):
                     copies.add((slug, name))
-                elif theirs:
-                    checks.append(((slug, name), (parent, theirs, tip)))
-        found = pool.map(contained, [check for _, check in checks])
-        copies.update(key for (key, _), inside in zip(checks, found) if inside)
+                else:
+                    checks.append((parent, slug, name, tip, name in upstream))
+        chunks = [checks[start : start + 10] for start in range(0, len(checks), 10)]
+        for chunk, inside in zip(chunks, pool.map(contained, chunks)):
+            copies.update((chunk[index][1], chunk[index][2]) for index in inside)
     return copies
 
 
