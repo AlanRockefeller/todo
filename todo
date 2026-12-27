@@ -436,19 +436,23 @@ def all_refs(token, query, slug, warnings, after=None):
     owner, name = slug.split("/", 1)
     refs = []
     while True:
+        kept = None  # the last answer with branches in it, even a short one
         for attempt in range(2):
             try:
                 result = graphql(token, query, {"owner": owner, "name": name, "after": after})
             except RuntimeError as error:  # one page failing shouldn't sink the rest
                 result = {"errors": [{"message": str(error)}]}
             found = ((result.get("data") or {}).get("repository") or {}).get("refs")
+            if found:
+                kept = result, found
             if (found and not partial(result)) or attempt:
                 break
             time.sleep(1)
-        if not found:
+        if not kept:
             warnings.append(f"{slug}: could not read all its branches "
                             f"({partial(result) or 'no answer'})")
             return refs
+        result, found = kept
         nodes = found.get("nodes") or []
         refs.extend(filter(None, nodes))
         if None in nodes:
@@ -580,17 +584,24 @@ def branches_without_pull_requests(token, repositories, warnings):
         default = repository.get("defaultBranchRef")
         if not default:
             continue
+        blank = 0
         for ref in repository.get("branches") or []:
             if ref["name"] == default["name"] or ref["name"].startswith("dependabot/"):
                 continue
             tip = (ref.get("target") or {}).get("oid")
+            if not tip:  # GitHub cut its commit out of the answer
+                blank += 1
+                continue
             pulls = list(filter(None, (ref.get("associatedPullRequests") or {})
                                 .get("nodes") or []))
             if any(pull.get("state") == "OPEN" for pull in pulls):
                 continue
-            if tip and any(pull.get("headRefOid") == tip for pull in pulls):
+            if any(pull.get("headRefOid") == tip for pull in pulls):
                 continue
             candidates.append((repository, default["name"], ref))
+        if blank:
+            warnings.append(f"{repository['nameWithOwner']}: GitHub sent "
+                            f"{plural(blank, 'branch', 'es')} without its commit")
     copies = upstream_copies(token, candidates, warnings)
     candidates = [entry for entry in candidates
                   if (entry[0]["nameWithOwner"], entry[2]["name"]) not in copies]
@@ -698,8 +709,12 @@ def other_branches_without_pull_requests(token, pairs, login, warnings):
             if not ref or not default or ref["name"] == default["name"]:
                 continue
             tip = (ref.get("target") or {}).get("oid")
+            if not tip:  # GitHub cut its commit out of the answer
+                warnings.append(f"{repository.get('nameWithOwner')}: GitHub sent the "
+                                f"branch {ref['name']} without its commit")
+                continue
             pulls = filter(None, (ref.get("associatedPullRequests") or {}).get("nodes") or [])
-            if any(pull.get("state") == "OPEN" or (tip and pull.get("headRefOid") == tip)
+            if any(pull.get("state") == "OPEN" or pull.get("headRefOid") == tip
                    for pull in pulls):
                 continue
             comparison = default.get("compare")
