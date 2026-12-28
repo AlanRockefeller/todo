@@ -29,6 +29,7 @@ REST_URL = "https://api.github.com"
 DEFAULT_PATHS = ["~/code"]
 MAX_DEPTH = 3
 BRANCHES_PER_REPO = 8
+REPOSITORY_PAGE = 20  # repos per query; halved when GitHub cuts an answer short
 NOTIFICATION_PAGES = 20  # of 50 threads each
 ACTIVITY_PREFETCH = 40  # threads whose latest comment is fetched at startup
 PASSIVE_SHOWN = 10  # passive notifications in the plain report without --all
@@ -365,64 +366,250 @@ def search(token, query, fields):
         after = found["pageInfo"]["endCursor"]
 
 
+# A branch with its pull requests: the repository query reads each repo's
+# first page of these, and BRANCH_QUERY reads the rest.
+BRANCH_FIELDS = """
+  pageInfo { hasNextPage endCursor }
+  nodes {
+    name
+    target { oid ... on Commit { committedDate } }
+    associatedPullRequests(first: 10) {
+      nodes { state headRefOid }
+    }
+  }
+"""
+
 REPOSITORY_QUERY = """
-query($after: String) {
+query($after: String, $size: Int!) {
   viewer {
-    repositories(first: 50, after: $after, ownerAffiliations: [OWNER],
+    repositories(first: $size, after: $after, ownerAffiliations: [OWNER],
                  isArchived: false) {
       pageInfo { hasNextPage endCursor }
       nodes {
         nameWithOwner url
+        parent { nameWithOwner }
         vulnerabilityAlerts(states: [OPEN]) { totalCount }
         defaultBranchRef {
           name
           target { oid ... on Commit { statusCheckRollup { state } } }
         }
-        refs(refPrefix: "refs/heads/", first: 100) {
-          nodes {
-            name
-            target { oid ... on Commit { committedDate } }
-            associatedPullRequests(first: 10) {
-              nodes { state headRefOid }
-            }
-          }
-        }
+        refs(refPrefix: "refs/heads/", first: 100) { %s }
       }
+    }
+  }
+}
+""" % BRANCH_FIELDS
+
+BRANCH_QUERY = """
+query($owner: String!, $name: String!, $after: String) {
+  repository(owner: $owner, name: $name) {
+    refs(refPrefix: "refs/heads/", first: 100, after: $after) { %s }
+  }
+}
+""" % BRANCH_FIELDS
+
+# A fork's parent's branches, to leave out the copies a fork took from it.
+UPSTREAM_QUERY = """
+query($owner: String!, $name: String!, $after: String) {
+  repository(owner: $owner, name: $name) {
+    refs(refPrefix: "refs/heads/", first: 100, after: $after) {
+      pageInfo { hasNextPage endCursor }
+      nodes { name target { oid } }
     }
   }
 }
 """
 
 
-def fetch_repositories(token):
-    repositories = []
-    after = None
+def partial(result, ignore=()):
+    """The first error GitHub sent with an answer it cut short, or None.
+    Errors of a type in ignore (such as NOT_FOUND) don't count."""
+    for error in result.get("errors") or []:
+        if error.get("type") not in ignore:
+            return (error.get("message") or "GraphQL error").rstrip(".")
+    return None
+
+
+def all_refs(token, query, slug, warnings, after=None):
+    """Read a repository's branches (from the cursor after on, if given),
+    retrying a page GitHub cuts short once. Notes what is still missing."""
+    owner, name = slug.split("/", 1)
+    refs = []
     while True:
-        result = graphql(token, REPOSITORY_QUERY, {"after": after})
-        found = result["data"]["viewer"]["repositories"]
-        repositories.extend(found["nodes"])
-        if not found["pageInfo"]["hasNextPage"]:
-            return repositories
+        kept = None  # the last answer with branches in it, even a short one
+        for attempt in range(2):
+            try:
+                result = graphql(token, query, {"owner": owner, "name": name, "after": after})
+            except RuntimeError as error:  # one page failing shouldn't sink the rest
+                result = {"errors": [{"message": str(error)}]}
+            found = ((result.get("data") or {}).get("repository") or {}).get("refs")
+            if found:
+                kept = result, found
+            if (found and not partial(result)) or attempt:
+                break
+            time.sleep(1)
+        if not kept:
+            warnings.append(f"{slug}: could not read all its branches "
+                            f"({partial(result) or 'no answer'})")
+            return refs
+        # If the retry failed outright, say so too, not just what was wrong
+        # with the page kept.
+        retry = partial(result) if result is not kept[0] else None
+        result, found = kept
+        problem = "; ".join(filter(None, [partial(result),
+                                          retry and f"the retry failed: {retry}"]))
+        nodes = found.get("nodes") or []
+        refs.extend(filter(None, nodes))
+        if None in nodes:
+            warnings.append(f"{slug}: GitHub left out {plural(nodes.count(None), 'branch', 'es')} "
+                            f"({problem or 'empty entries'})")
+        elif problem:
+            warnings.append(f"{slug}: GitHub's answer about its branches was incomplete "
+                            f"({problem})")
+        info = found.get("pageInfo") or {}
+        if not info.get("hasNextPage"):
+            return refs
+        after = info.get("endCursor")
+
+
+def fetch_repositories(token, warnings):
+    """Your repositories with all their branches. A page GitHub cuts short
+    (it limits what one query may cost) is asked again in smaller pages;
+    what is still missing after that goes in warnings."""
+    repositories, after, size = [], None, REPOSITORY_PAGE
+    while True:
+        result = graphql(token, REPOSITORY_QUERY, {"after": after, "size": size})
+        found = ((result.get("data") or {}).get("viewer") or {}).get("repositories")
+        nodes = (found or {}).get("nodes") or []
+        problem = partial(result) or (
+            "some entries came back empty"
+            if None in nodes or any(None in ((r.get("refs") or {}).get("nodes") or [])
+                                    for r in filter(None, nodes)) else None)
+        if problem and size > 1:
+            size //= 2
+            continue
+        if not found:
+            raise RuntimeError(problem or "GitHub sent no repository list")
+        page = list(filter(None, nodes))
+        for repository in page:
+            refs = repository.get("refs") or {}
+            repository["branches"] = list(filter(None, refs.get("nodes") or []))
+            info = refs.get("pageInfo") or {}
+            repository["more"] = info.get("endCursor") if info.get("hasNextPage") else None
+            repositories.append(repository)
+        if problem:
+            # Even one repository at a time came back short; say so, and go
+            # back to full pages for the rest.
+            names = ", ".join(r["nameWithOwner"] for r in page) or "One of your repositories"
+            warnings.append(f"{names}: GitHub's answer was incomplete, so branches, "
+                            f"CI or alerts may be missing ({problem})")
+            size = REPOSITORY_PAGE
+        if not (found.get("pageInfo") or {}).get("hasNextPage"):
+            break
         after = found["pageInfo"]["endCursor"]
 
+    def rest_of(repository):
+        return all_refs(token, BRANCH_QUERY, repository["nameWithOwner"], warnings,
+                        after=repository["more"])
 
-def branches_without_pull_requests(token, repositories):
+    busy = [repository for repository in repositories if repository["more"]]
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        for repository, refs in zip(busy, pool.map(rest_of, busy)):
+            repository["branches"].extend(refs)
+    return repositories
+
+
+def upstream_copies(token, candidates, warnings):
+    """The fork branches among candidates that hold nothing the parent
+    repository lacks: the parent's default branch already contains them, or
+    they are copies of the parent's branch of the same name (the same commit,
+    or an older one it contains). Returns their (repo, branch) keys."""
+    forks = {}
+    for repository, _, ref in candidates:
+        parent = (repository.get("parent") or {}).get("nameWithOwner")
+        tip = (ref.get("target") or {}).get("oid")
+        if parent and tip:
+            forks.setdefault(parent, []).append((repository["nameWithOwner"], ref["name"], tip))
+
+    def tips(parent):
+        return {ref["name"]: (ref.get("target") or {}).get("oid")
+                for ref in all_refs(token, UPSTREAM_QUERY, parent, warnings)}
+
+    def contained(chunk):
+        """Of chunk's (parent, fork slug, branch, tip, has same name), the
+        indexes whose tip the parent's default branch or same-named branch
+        contains."""
+        parts = []
+        for index, (parent, slug, name, tip, same) in enumerate(chunk):
+            owner, repo = parent.split("/", 1)
+            # owner:branch names the branch in that owner's fork of the parent.
+            head = json.dumps(f"{slug.split('/', 1)[0]}:{name}")
+            compare = f"compare(headRef: {head}) {{ aheadBy headTarget {{ oid }} }}"
+            parts.append(
+                f"c{index}: repository(owner: {json.dumps(owner)}, name: {json.dumps(repo)}) "
+                f"{{ defaultBranchRef {{ {compare} }} "
+                + (f"ref(qualifiedName: {json.dumps('refs/heads/' + name)}) {{ {compare} }} "
+                   if same else "") + "}")
+        try:
+            data = graphql(token, "{ %s }" % "\n".join(parts)).get("data") or {}
+        except RuntimeError:
+            return set()  # can't tell; list them
+        inside = set()
+        for index, (_, _, _, tip, _) in enumerate(chunk):
+            repository = data.get(f"c{index}") or {}
+            for base in (repository.get("defaultBranchRef"), repository.get("ref")):
+                comparison = (base or {}).get("compare") or {}
+                # Only trust it for the commit we listed (not a newer push,
+                # or another fork of the parent with the same owner).
+                if (comparison.get("aheadBy") == 0
+                        and (comparison.get("headTarget") or {}).get("oid") == tip):
+                    inside.add(index)
+        return inside
+
+    copies, checks = set(), []
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        for parent, upstream in zip(forks, pool.map(tips, forks)):
+            for slug, name, tip in forks[parent]:
+                if tip == upstream.get(name):
+                    copies.add((slug, name))
+                else:
+                    checks.append((parent, slug, name, tip, name in upstream))
+        chunks = [checks[start : start + 10] for start in range(0, len(checks), 10)]
+        for chunk, inside in zip(chunks, pool.map(contained, chunks)):
+            copies.update((chunk[index][1], chunk[index][2]) for index in inside)
+    return copies
+
+
+def branches_without_pull_requests(token, repositories, warnings):
     """Branches that are ahead of the default branch and have no open PR
-    (and no closed or merged PR for their current commit)."""
+    (and no closed or merged PR for their current commit). In a fork, a
+    branch that is only a copy of the parent's branch is left out."""
     candidates = []
     for repository in repositories:
         default = repository.get("defaultBranchRef")
         if not default:
             continue
-        for ref in repository["refs"]["nodes"]:
+        blank = 0
+        for ref in repository.get("branches") or []:
             if ref["name"] == default["name"] or ref["name"].startswith("dependabot/"):
                 continue
-            pulls = ref["associatedPullRequests"]["nodes"]
-            if any(pull["state"] == "OPEN" for pull in pulls):
+            tip = (ref.get("target") or {}).get("oid")
+            if not tip:  # GitHub cut its commit out of the answer
+                blank += 1
                 continue
-            if any(pull["headRefOid"] == ref["target"]["oid"] for pull in pulls):
+            pulls = list(filter(None, (ref.get("associatedPullRequests") or {})
+                                .get("nodes") or []))
+            if any(pull.get("state") == "OPEN" for pull in pulls):
+                continue
+            if any(pull.get("headRefOid") == tip for pull in pulls):
                 continue
             candidates.append((repository, default["name"], ref))
+        if blank:
+            warnings.append(f"{repository['nameWithOwner']}: GitHub sent "
+                            f"{plural(blank, 'branch', 'es')} without its commit")
+    copies = upstream_copies(token, candidates, warnings)
+    candidates = [entry for entry in candidates
+                  if (entry[0]["nameWithOwner"], entry[2]["name"]) not in copies]
 
     def compare(chunk):
         parts = []
@@ -482,7 +669,7 @@ def local_branches_on_other_repos(paths, login):
     return sorted(pairs)
 
 
-def other_branches_without_pull_requests(token, pairs, login):
+def other_branches_without_pull_requests(token, pairs, login, warnings):
     """Like branches_without_pull_requests, for branches you pushed to repos
     you don't own (found through local clones). A branch you only track
     there, such as an upstream release branch, is left out: one of the
@@ -512,7 +699,13 @@ def other_branches_without_pull_requests(token, pairs, login):
                 "target { oid ... on Commit { committedDate } } "
                 "associatedPullRequests(first: 10) { nodes { state headRefOid } } } }"
             )
-        data = graphql(token, "{ %s }" % "\n".join(parts)).get("data") or {}
+        result = graphql(token, "{ %s }" % "\n".join(parts))
+        # A branch or repo deleted on GitHub is NOT_FOUND; it is simply left out.
+        problem = partial(result, ignore=("NOT_FOUND",))
+        if problem:
+            warnings.append(f"{', '.join(sorted({slug for slug, _ in chunk}))}: GitHub's "
+                            f"answer about your branches there was incomplete ({problem})")
+        data = result.get("data") or {}
         found = []
         for index in range(len(chunk)):
             repository = data.get(f"c{index}")
@@ -520,8 +713,13 @@ def other_branches_without_pull_requests(token, pairs, login):
             default = (repository or {}).get("defaultBranchRef")
             if not ref or not default or ref["name"] == default["name"]:
                 continue
-            pulls = ref["associatedPullRequests"]["nodes"]
-            if any(pull["state"] == "OPEN" or pull["headRefOid"] == ref["target"]["oid"]
+            tip = (ref.get("target") or {}).get("oid")
+            if not tip:  # GitHub cut its commit out of the answer
+                warnings.append(f"{repository.get('nameWithOwner')}: GitHub sent the "
+                                f"branch {ref['name']} without its commit")
+                continue
+            pulls = filter(None, (ref.get("associatedPullRequests") or {}).get("nodes") or [])
+            if any(pull.get("state") == "OPEN" or pull.get("headRefOid") == tip
                    for pull in pulls):
                 continue
             comparison = default.get("compare")
@@ -1183,11 +1381,13 @@ def gather_github(paths, light=False):
         except RuntimeError as error:
             return error
 
+    warnings = []  # parts of an answer GitHub left out
+
     def repository_checks():
-        repositories = fetch_repositories(token)
-        branches = safely(branches_without_pull_requests, token, repositories)
+        repositories = fetch_repositories(token, warnings)
+        branches = safely(branches_without_pull_requests, token, repositories, warnings)
         others = safely(other_branches_without_pull_requests, token,
-                        local_branches_on_other_repos(paths, login), login)
+                        local_branches_on_other_repos(paths, login), login, warnings)
         if isinstance(branches, RuntimeError) or isinstance(others, RuntimeError):
             return repositories, branches if isinstance(branches, RuntimeError) else others
         return repositories, branches + others
@@ -1203,6 +1403,7 @@ def gather_github(paths, light=False):
                                                0 if light else ACTIVITY_PREFETCH)
         results = {name: future.result() for name, future in futures.items()}
     results.setdefault("repositories", None)
+    results["warnings"] = warnings
 
     results["login"] = login
     assess_github(results)
@@ -1324,6 +1525,8 @@ def display_github(results, show_all, state):
     else:
         heading("Pushed branches without a PR", len(branches))
         counts["branches without PRs"] = len(branches)
+    for warning in results.get("warnings") or []:
+        print(yellow(f"  incomplete: {warning}"))
     by_repository = {}
     for entry in branches:
         by_repository.setdefault(entry[0]["nameWithOwner"], []).append(entry)
@@ -2055,7 +2258,7 @@ def collect_items(args, paths, items, errors, light=False, results=None):
                       updated=node["updatedAt"], move=move)
         title = f"{slug}#{node['number']}  {clean(node['title'])}"
         key, activity = node_identity(node), node["updatedAt"]
-        if thread and (thread_rank(thread) < 2 or not move["yours"]):
+        if thread and not move["yours"]:
             # Directed threads lead the menu; passive ones go to the bottom.
             add(UNREAD if thread_rank(thread) < 2 else PASSIVE, title,
                 prompt + unread_note(thread), key, activity, thread=thread, unread=True,
@@ -2063,8 +2266,8 @@ def collect_items(args, paths, items, errors, light=False, results=None):
                 order=(thread["rank"], 0),
                 home=home, details=[thread_reason(thread)] + details, **common)
         elif thread:
-            # A passive thread on something that is your move stays in Needs
-            # you (marked unread) rather than sinking with the passive ones.
+            # Your move always goes in Needs you, marked unread, so an unread
+            # thread never hides it in Unread or sinks it with the passive ones.
             add(NEEDS_YOU, title, prompt + unread_note(thread), key, activity,
                 thread=thread, unread=True,
                 meta=" · ".join(filter(None, [thread_reason(thread), meta])),
@@ -2122,6 +2325,7 @@ def collect_items(args, paths, items, errors, light=False, results=None):
     if not checks:
         return results
     repositories, branches = checks
+    errors.extend(f"incomplete: {warning}" for warning in results.get("warnings") or [])
 
     section = "Pushed branches without a PR"
     by_repository = {}
