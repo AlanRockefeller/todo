@@ -426,7 +426,7 @@ def partial(result, ignore=()):
     Errors of a type in ignore (such as NOT_FOUND) don't count."""
     for error in result.get("errors") or []:
         if error.get("type") not in ignore:
-            return error.get("message") or "GraphQL error"
+            return (error.get("message") or "GraphQL error").rstrip(".")
     return None
 
 
@@ -452,15 +452,20 @@ def all_refs(token, query, slug, warnings, after=None):
             warnings.append(f"{slug}: could not read all its branches "
                             f"({partial(result) or 'no answer'})")
             return refs
+        # If the retry failed outright, say so too, not just what was wrong
+        # with the page kept.
+        retry = partial(result) if result is not kept[0] else None
         result, found = kept
+        problem = "; ".join(filter(None, [partial(result),
+                                          retry and f"the retry failed: {retry}"]))
         nodes = found.get("nodes") or []
         refs.extend(filter(None, nodes))
         if None in nodes:
             warnings.append(f"{slug}: GitHub left out {plural(nodes.count(None), 'branch', 'es')} "
-                            f"({partial(result) or 'empty entries'})")
-        elif partial(result):
+                            f"({problem or 'empty entries'})")
+        elif problem:
             warnings.append(f"{slug}: GitHub's answer about its branches was incomplete "
-                            f"({partial(result)})")
+                            f"({problem})")
         info = found.get("pageInfo") or {}
         if not info.get("hasNextPage"):
             return refs
